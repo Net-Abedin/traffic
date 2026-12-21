@@ -1,7 +1,9 @@
+import asyncio
 import html
 import json
 import os
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -9,8 +11,6 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pymongo import MongoClient
-
-app = FastAPI()
 
 IRST = timezone(timedelta(hours=3, minutes=30))
 GIB = 1024 ** 3
@@ -27,6 +27,8 @@ ADMIN_CHAT_ID = str(os.environ.get("ADMIN_CHAT_ID", "")).strip()
 CRON_SECRET = os.environ.get("CRON_SECRET", "")
 TG_WEBHOOK_SECRET = os.environ.get("TG_WEBHOOK_SECRET", "")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+OFFLINE_TIMEOUT_SEC = int(os.environ.get("OFFLINE_TIMEOUT_SEC", "780"))
+WATCHDOG_INTERVAL_SEC = 60
 
 _client: Optional[MongoClient] = None
 
@@ -49,6 +51,10 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def now_irst_time() -> str:
+    return datetime.now(IRST).strftime("%H:%M:%S")
+
+
 def today_irst() -> str:
     return datetime.now(IRST).strftime("%Y-%m-%d")
 
@@ -59,6 +65,20 @@ def yesterday_irst() -> str:
 
 def ltr(val: str) -> str:
     return f"{LRM}{val}{LRM}"
+
+
+def fmt_duration(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return f"{sec} ثانیه"
+    mins, rem_s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins} دقیقه و {rem_s} ثانیه" if rem_s else f"{mins} دقیقه"
+    hrs, rem_m = divmod(mins, 60)
+    if hrs < 24:
+        return f"{hrs} ساعت و {rem_m} دقیقه" if rem_m else f"{hrs} ساعت"
+    days, rem_h = divmod(hrs, 24)
+    return f"{days} روز و {rem_h} ساعت" if rem_h else f"{days} روز"
 
 
 def parse_uptime(raw: str) -> Optional[int]:
@@ -136,7 +156,14 @@ def mode_label(mode: str) -> str:
     }.get(mode, "مجموع (RX + TX)")
 
 
-def status_info(online: bool, mins_ago: Optional[int]) -> tuple[str, str]:
+def status_info(
+    online: bool,
+    mins_ago: Optional[int],
+    alert_down: bool = False,
+    alert_source: str = "",
+) -> tuple[str, str]:
+    if alert_down and alert_source == "netwatch":
+        return ("🔴", "قطع شده (تشخیص ردیوس)")
     if mins_ago is None:
         return ("⚪", "در انتظار اولین گزارش")
     if online:
@@ -269,13 +296,16 @@ def build_server_stats(db, srv: dict) -> dict:
     avg_daily_b = used_b / days_elapsed
     est_days = (rem_b / avg_daily_b) if (quota_b > 0 and avg_daily_b > 0) else None
 
+    alert_down = bool(srv.get("alert_down", False))
+    alert_source = str(srv.get("alert_down_source", ""))
+
     last_seen = srv.get("last_seen")
     online = False
     mins_ago = None
     if isinstance(last_seen, datetime):
         diff = (now_utc() - last_seen).total_seconds()
         mins_ago = max(0, int(diff // 60))
-        online = diff < 1500
+        online = (diff < 900) and (not alert_down)
 
     start_14 = (datetime.now(IRST) - timedelta(days=13)).strftime("%Y-%m-%d")
     daily_docs = list(
@@ -304,6 +334,8 @@ def build_server_stats(db, srv: dict) -> dict:
         "mode": mode,
         "online": online,
         "mins_ago": mins_ago,
+        "alert_down": alert_down,
+        "alert_source": alert_source,
         "today_rx": t_rx,
         "today_tx": t_tx,
         "today_total": t_rx + t_tx,
@@ -328,7 +360,9 @@ def build_server_stats(db, srv: dict) -> dict:
 
 def format_server_card(db, srv: dict, notice: str = "") -> str:
     st = build_server_stats(db, srv)
-    dot, seen_txt = status_info(st["online"], st["mins_ago"])
+    dot, seen_txt = status_info(
+        st["online"], st["mins_ago"], st["alert_down"], st["alert_source"]
+    )
     safe_name = html.escape(st["name"])
 
     lines = []
@@ -337,7 +371,7 @@ def format_server_card(db, srv: dict, notice: str = "") -> str:
         lines.append("")
 
     lines.append(f"{dot} <b>{safe_name}</b>")
-    lines.append(f"آخرین گزارش: {seen_txt}")
+    lines.append(f"وضعیت: {seen_txt}")
     lines.append("")
 
     if st["quota_gb"] > 0:
@@ -403,7 +437,9 @@ def format_home_view(db, notice: str = "") -> str:
 
     for srv in srvs:
         st = build_server_stats(db, srv)
-        dot, seen_txt = status_info(st["online"], st["mins_ago"])
+        dot, seen_txt = status_info(
+            st["online"], st["mins_ago"], st["alert_down"], st["alert_source"]
+        )
         block = [f"{dot} <b>{html.escape(st['name'])}</b>  <i>({seen_txt})</i>"]
         if st["quota_gb"] > 0:
             pct_txt = f"{min(st['pct'], 999.9):.0f}%"
@@ -523,7 +559,9 @@ def kb_home(db) -> dict:
     rows = []
     for srv in srvs:
         st = build_server_stats(db, srv)
-        dot, _ = status_info(st["online"], st["mins_ago"])
+        dot, _ = status_info(
+            st["online"], st["mins_ago"], st["alert_down"], st["alert_source"]
+        )
         pct_part = f" • {min(st['pct'], 999):.0f}%" if st["quota_gb"] > 0 else ""
         rows.append(
             [{"text": f"{dot} {st['name']}{pct_part}", "callback_data": f"srv:{st['id']}"}]
@@ -662,7 +700,15 @@ def kb_alert(sid: str) -> dict:
     }
 
 
-# ---------------- Alerts ----------------
+def kb_down_alert(sid: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "📊 بررسی وضعیت سرور", "callback_data": f"srv:{sid}"}]
+        ]
+    }
+
+
+# ---------------- Alerts & Watchdog ----------------
 
 def check_and_send_alerts(db, srv: dict):
     quota_gb = float(srv.get("quota_gb", 0))
@@ -690,6 +736,67 @@ def check_and_send_alerts(db, srv: dict):
                 f"• معیار: {mode_label(srv.get('billing_mode', 'both'))}",
                 kb_alert(srv["_id"]),
             )
+
+
+def watchdog_check_once():
+    if not MONGO_URI or not BOT_TOKEN or not ADMIN_CHAT_ID:
+        return
+    db = get_db()
+    now = now_utc()
+    for srv in db.servers.find():
+        last_seen = srv.get("last_seen")
+        if not isinstance(last_seen, datetime):
+            continue
+        diff = (now - last_seen).total_seconds()
+        if diff >= OFFLINE_TIMEOUT_SEC and not srv.get("alert_down", False):
+            res = db.servers.update_one(
+                {"_id": srv["_id"], "alert_down": {"$ne": True}},
+                {
+                    "$set": {
+                        "alert_down": True,
+                        "alert_down_since": last_seen,
+                        "alert_down_source": "watchdog",
+                    }
+                },
+            )
+            if res.modified_count > 0:
+                mins = int(diff // 60)
+                name = html.escape(srv.get("name", srv["_id"]))
+                send_tg(
+                    ADMIN_CHAT_ID,
+                    f"🔴 <b>هشدار عدم دریافت گزارش — {name}</b>\n\n"
+                    f"بیش از <b>{mins} دقیقه</b> است که آمار ترافیک از این سرور نرسیده است.\n"
+                    f"• آخرین گزارش: {mins} دقیقه پیش\n"
+                    f"• زمان هشدار: <code>{now_irst_time()}</code>\n"
+                    f"• منبع بررسی: پایش پشتیبان (Render)",
+                    kb_down_alert(srv["_id"]),
+                )
+
+
+async def watchdog_loop():
+    await asyncio.sleep(30)
+    while True:
+        try:
+            await asyncio.to_thread(watchdog_check_once)
+        except Exception:
+            pass
+        await asyncio.sleep(WATCHDOG_INTERVAL_SEC)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(watchdog_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 # ---------------- Actions Helpers ----------------
@@ -792,6 +899,79 @@ def apply_new_cycle(db, sid: str, new_q: Optional[float] = None) -> tuple[Option
 
 # ---------------- FastAPI Routes ----------------
 
+@app.api_route("/api/alert", methods=["GET", "POST"])
+def server_alert(
+    server: str,
+    key: str,
+    status: str,
+    source: str = "netwatch",
+):
+    if not INGEST_SECRET or key != INGEST_SECRET:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", server):
+        raise HTTPException(status_code=400, detail="invalid server id")
+    st_norm = status.strip().lower()
+    if st_norm not in ("down", "up"):
+        raise HTTPException(status_code=400, detail="invalid status")
+
+    db = get_db()
+    ts = now_utc()
+    srv = db.servers.find_one({"_id": server})
+    name = html.escape(srv.get("name", server)) if srv else html.escape(server)
+
+    if st_norm == "down":
+        if srv and srv.get("alert_down", False):
+            return {"ok": True, "skipped": "already_down"}
+        if srv:
+            db.servers.update_one(
+                {"_id": server},
+                {
+                    "$set": {
+                        "alert_down": True,
+                        "alert_down_since": ts,
+                        "alert_down_source": source,
+                    }
+                },
+            )
+        send_tg(
+            ADMIN_CHAT_ID,
+            f"🔴 <b>هشدار قطعی سرور — {name}</b>\n\n"
+            f"ارتباط با سرور از سمت ردیوس قطع شد.\n"
+            f"• زمان تشخیص: <code>{now_irst_time()}</code>\n"
+            f"• منبع بررسی: Netwatch (ردیوس)",
+            kb_down_alert(server) if srv else None,
+        )
+        return {"ok": True, "alert": "down_sent"}
+
+    if srv and not srv.get("alert_down", False):
+        return {"ok": True, "skipped": "already_up"}
+
+    dur_txt = "نامشخص"
+    if srv:
+        down_since = srv.get("alert_down_since")
+        if isinstance(down_since, datetime):
+            dur_txt = fmt_duration((ts - down_since).total_seconds())
+        db.servers.update_one(
+            {"_id": server},
+            {
+                "$set": {
+                    "alert_down": False,
+                    "alert_down_since": None,
+                    "alert_down_source": "",
+                }
+            },
+        )
+    send_tg(
+        ADMIN_CHAT_ID,
+        f"🟢 <b>وصل شدن مجدد سرور — {name}</b>\n\n"
+        f"سرور دوباره در دسترس قرار گرفت.\n"
+        f"• مدت قطعی: <b>{dur_txt}</b>\n"
+        f"• زمان برگشت: <code>{now_irst_time()}</code>",
+        kb_down_alert(server) if srv else None,
+    )
+    return {"ok": True, "alert": "up_sent", "duration": dur_txt}
+
+
 @app.api_route("/api/ingest", methods=["GET", "POST"])
 def ingest(
     server: str,
@@ -832,6 +1012,9 @@ def ingest(
                     "quota_gb": 0,
                     "billing_mode": "both",
                     "alerted_pct": [],
+                    "alert_down": False,
+                    "alert_down_since": None,
+                    "alert_down_source": "",
                 }
             )
         else:
@@ -891,6 +1074,32 @@ def ingest(
         },
         upsert=True,
     )
+
+    if srv.get("alert_down", False) and srv.get("alert_down_source") == "watchdog":
+        down_since = srv.get("alert_down_since")
+        dur_txt = (
+            fmt_duration((ts - down_since).total_seconds())
+            if isinstance(down_since, datetime)
+            else "نامشخص"
+        )
+        db.servers.update_one(
+            {"_id": server},
+            {
+                "$set": {
+                    "alert_down": False,
+                    "alert_down_since": None,
+                    "alert_down_source": "",
+                }
+            },
+        )
+        send_tg(
+            ADMIN_CHAT_ID,
+            f"🟢 <b>ازسرگیری گزارش سرور — {html.escape(srv.get('name', server))}</b>\n\n"
+            f"ارسال آمار ترافیک دوباره برقرار شد.\n"
+            f"• مدت وقفه: <b>{dur_txt}</b>\n"
+            f"• زمان برگشت: <code>{now_irst_time()}</code>",
+            kb_down_alert(server),
+        )
 
     updated = db.servers.find_one({"_id": server})
     if updated:
@@ -1231,7 +1440,6 @@ async def telegram_webhook(request: Request):
 
     is_single = db.servers.count_documents({}) <= 1
 
-    # Handle slash commands (always clears pending input)
     if text.startswith("/"):
         clear_pending(db, chat_id)
         parts = text.split()
@@ -1313,7 +1521,6 @@ async def telegram_webhook(request: Request):
             send_tg(chat_id, format_home_view(db), kb_home(db))
         return {"ok": True}
 
-    # Handle pending interactive input from buttons
     pending = get_pending(db, chat_id)
     if pending:
         ptype = pending.get("type")
@@ -1379,7 +1586,6 @@ async def telegram_webhook(request: Request):
                 send_tg(chat_id, "سرور پیدا نشد.", kb_home(db))
         return {"ok": True}
 
-    # Any plain message opens the clean button dashboard
     send_tg(chat_id, format_home_view(db), kb_home(db))
     return {"ok": True}
 
@@ -1448,7 +1654,9 @@ DATA.forEach((s, idx) => {
   card.className = "card";
   const color = s.pct >= 90 ? "#ef4444" : s.pct >= 75 ? "#f59e0b" : "#10b981";
   const statusCls = s.online ? "on" : "off";
-  const statusTxt = s.online ? `آنلاین (${s.mins_ago} دقیقه پیش)` : `آفلاین/تاخیر (${s.mins_ago ?? "-"} دقیقه پیش)`;
+  const statusTxt = (s.alert_down && s.alert_source === "netwatch")
+    ? "قطع شده (ردیوس)"
+    : (s.online ? `آنلاین (${s.mins_ago} دقیقه پیش)` : `آفلاین/تاخیر (${s.mins_ago ?? "-"} دقیقه پیش)`);
   const quotaBlock = s.quota_gb > 0 ? `
     <div class="bar-bg"><div class="bar-fg" style="width:${Math.min(100, s.pct).toFixed(1)}%;background:${color}"></div></div>
     <div style="font-size:13px;color:#cbd5e1">
