@@ -305,6 +305,7 @@ def ingest(
     rx: int,
     tx: int,
     uptime: str = "",
+    sync: int = 0,
 ):
     if not INGEST_SECRET or key != INGEST_SECRET:
         raise HTTPException(status_code=401, detail="unauthorized")
@@ -319,25 +320,49 @@ def ingest(
     up_sec = parse_uptime(uptime)
 
     srv = db.servers.find_one({"_id": server})
-    if not srv:
-        db.servers.insert_one(
-            {
-                "_id": server,
-                "name": server,
-                "last_rx": rx,
-                "last_tx": tx,
-                "last_uptime_sec": up_sec if up_sec is not None else 0,
-                "last_seen": ts,
-                "cycle_start": today_str,
-                "cycle_rx": 0,
-                "cycle_tx": 0,
-                "cycle_offset_bytes": 0,
-                "quota_gb": 0,
-                "billing_mode": "both",
-                "alerted_pct": [],
-            }
+    if not srv or sync == 1:
+        up_val = up_sec if up_sec is not None else 0
+        if not srv:
+            db.servers.insert_one(
+                {
+                    "_id": server,
+                    "name": server,
+                    "last_rx": rx,
+                    "last_tx": tx,
+                    "last_uptime_sec": up_val,
+                    "last_seen": ts,
+                    "cycle_start": today_str,
+                    "cycle_rx": rx,
+                    "cycle_tx": tx,
+                    "cycle_offset_bytes": 0,
+                    "quota_gb": 0,
+                    "billing_mode": "both",
+                    "alerted_pct": [],
+                }
+            )
+        else:
+            db.servers.update_one(
+                {"_id": server},
+                {
+                    "$set": {
+                        "last_rx": rx,
+                        "last_tx": tx,
+                        "last_uptime_sec": up_val,
+                        "last_seen": ts,
+                        "cycle_rx": rx,
+                        "cycle_tx": tx,
+                    }
+                },
+            )
+        db.daily_usage.update_one(
+            {"server_id": server, "date": today_str},
+            {"$set": {"rx": rx, "tx": tx}},
+            upsert=True,
         )
-        return {"ok": True, "status": "initialized"}
+        updated = db.servers.find_one({"_id": server})
+        if updated:
+            check_and_send_alerts(db, updated)
+        return {"ok": True, "status": "synced_with_current"}
 
     prev_rx = int(srv.get("last_rx", rx))
     prev_tx = int(srv.get("last_tx", tx))
