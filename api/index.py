@@ -14,6 +14,9 @@ app = FastAPI()
 
 IRST = timezone(timedelta(hours=3, minutes=30))
 GIB = 1024 ** 3
+LRM = "\u200e"
+
+DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫،", "01234567890123456789.,")
 
 MONGO_URI = os.environ.get("MONGO_URI", "")
 MONGO_DB = os.environ.get("MONGO_DB", "mikrotik_traffic")
@@ -50,6 +53,14 @@ def today_irst() -> str:
     return datetime.now(IRST).strftime("%Y-%m-%d")
 
 
+def yesterday_irst() -> str:
+    return (datetime.now(IRST) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def ltr(val: str) -> str:
+    return f"{LRM}{val}{LRM}"
+
+
 def parse_uptime(raw: str) -> Optional[int]:
     if not raw:
         return None
@@ -64,8 +75,46 @@ def parse_uptime(raw: str) -> Optional[int]:
     return w * 604800 + d * 86400 + h * 3600 + mi * 60 + s
 
 
-def fmt_gb(b: int) -> str:
-    return f"{b / GIB:.2f} GB"
+def parse_gb_input(raw: str) -> Optional[float]:
+    cleaned = raw.translate(DIGIT_MAP).lower()
+    cleaned = cleaned.replace("گیگابایت", "").replace("گیگ", "").replace("gb", "")
+    cleaned = cleaned.replace(",", "").replace(" ", "").strip()
+    if not cleaned:
+        return None
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return None
+    if val < 0:
+        return None
+    return val
+
+
+def fmt_gb(b: float) -> str:
+    return f"{b / GIB:,.2f} GB"
+
+
+def fmt_quota(q_gb: float) -> str:
+    if q_gb == int(q_gb):
+        return f"{int(q_gb):,} GB"
+    return f"{q_gb:,.1f} GB"
+
+
+def make_bar(pct: float, width: int = 10) -> str:
+    filled = max(0, min(width, round((pct / 100.0) * width)))
+    return "▓" * filled + "░" * (width - filled)
+
+
+def fmt_est_days(est_days: Optional[float], rem_b: int) -> str:
+    if rem_b <= 0:
+        return "اتمام حجم"
+    if est_days is None:
+        return "نامشخص"
+    if est_days < 1:
+        return "کمتر از ۱ روز"
+    if est_days < 10:
+        return f"حدود {est_days:.1f} روز"
+    return f"حدود {round(est_days)} روز"
 
 
 def calc_used_bytes(rx: int, tx: int, mode: str) -> int:
@@ -80,15 +129,46 @@ def calc_used_bytes(rx: int, tx: int, mode: str) -> int:
 
 def mode_label(mode: str) -> str:
     return {
-        "both": "RX + TX",
+        "both": "مجموع (RX + TX)",
         "tx": "فقط آپلود (TX)",
         "rx": "فقط دانلود (RX)",
         "max": "جهت بزرگ‌تر (Max)",
-    }.get(mode, "RX + TX")
+    }.get(mode, "مجموع (RX + TX)")
+
+
+def status_info(online: bool, mins_ago: Optional[int]) -> tuple[str, str]:
+    if mins_ago is None:
+        return ("⚪", "در انتظار اولین گزارش")
+    if online:
+        return ("🟢", f"آنلاین • {mins_ago} دقیقه پیش")
+    return ("🔴", f"تاخیر/آفلاین • {mins_ago} دقیقه پیش")
+
+
+def recalc_alerted(used_b: int, quota_gb: float) -> list:
+    if quota_gb <= 0:
+        return []
+    pct = used_b / (quota_gb * GIB) * 100.0
+    return [th for th in [75, 90, 95, 100] if pct >= th]
+
+
+# ---------------- Telegram API Helpers ----------------
+
+def tg_api(method: str, payload: dict, timeout: int = 10) -> dict:
+    if not BOT_TOKEN:
+        return {}
+    try:
+        r = httpx.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+            json=payload,
+            timeout=timeout,
+        )
+        return r.json()
+    except Exception:
+        return {}
 
 
 def send_tg(chat_id: str, text: str, reply_markup: Optional[dict] = None):
-    if not BOT_TOKEN or not chat_id:
+    if not chat_id:
         return
     payload = {
         "chat_id": chat_id,
@@ -98,28 +178,67 @@ def send_tg(chat_id: str, text: str, reply_markup: Optional[dict] = None):
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    try:
-        httpx.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json=payload,
-            timeout=10,
-        )
-    except Exception:
-        pass
+    tg_api("sendMessage", payload, timeout=10)
 
 
-def answer_cb(cb_id: str):
-    if not BOT_TOKEN or not cb_id:
+def edit_tg(
+    chat_id: str,
+    message_id: Optional[int],
+    text: str,
+    reply_markup: Optional[dict] = None,
+):
+    if not chat_id:
         return
-    try:
-        httpx.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery",
-            json={"callback_query_id": cb_id},
-            timeout=5,
-        )
-    except Exception:
-        pass
+    if not message_id:
+        send_tg(chat_id, text, reply_markup)
+        return
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    res = tg_api("editMessageText", payload, timeout=10)
+    if res.get("ok"):
+        return
+    desc = str(res.get("description", "")).lower()
+    if "message is not modified" in desc:
+        return
+    send_tg(chat_id, text, reply_markup)
 
+
+def answer_cb(cb_id: str, text: str = "", show_alert: bool = False):
+    if not cb_id:
+        return
+    payload = {"callback_query_id": cb_id, "show_alert": show_alert}
+    if text:
+        payload["text"] = text[:190]
+    tg_api("answerCallbackQuery", payload, timeout=5)
+
+
+# ---------------- Pending Input State (MongoDB) ----------------
+
+def set_pending(db, chat_id: str, action: dict):
+    db.bot_state.update_one(
+        {"_id": chat_id},
+        {"$set": {"pending": action, "updated_at": now_utc()}},
+        upsert=True,
+    )
+
+
+def get_pending(db, chat_id: str) -> Optional[dict]:
+    doc = db.bot_state.find_one({"_id": chat_id})
+    return doc.get("pending") if doc else None
+
+
+def clear_pending(db, chat_id: str):
+    db.bot_state.update_one({"_id": chat_id}, {"$unset": {"pending": ""}})
+
+
+# ---------------- Stats Calculation ----------------
 
 def build_server_stats(db, srv: dict) -> dict:
     sid = srv["_id"]
@@ -205,73 +324,345 @@ def build_server_stats(db, srv: dict) -> dict:
     }
 
 
-def format_stats_text(db, title: str = "گزارش ترافیک سرورها") -> str:
+# ---------------- Clean Message Formatters ----------------
+
+def format_server_card(db, srv: dict, notice: str = "") -> str:
+    st = build_server_stats(db, srv)
+    dot, seen_txt = status_info(st["online"], st["mins_ago"])
+    safe_name = html.escape(st["name"])
+
+    lines = []
+    if notice:
+        lines.append(notice)
+        lines.append("")
+
+    lines.append(f"{dot} <b>{safe_name}</b>")
+    lines.append(f"آخرین گزارش: {seen_txt}")
+    lines.append("")
+
+    if st["quota_gb"] > 0:
+        bar = make_bar(st["pct"], 10)
+        pct_txt = f"{min(st['pct'], 999.9):.1f}%"
+        est_txt = fmt_est_days(st["est_days"], st["rem_bytes"])
+        lines.append("📦 <b>مصرف دوره جاری</b>")
+        lines.append(f"<code>{bar}</code>  <b>{ltr(pct_txt)}</b>")
+        lines.append(
+            f"• مصرف‌شده: <b>{ltr(fmt_gb(st['used_bytes']))}</b> از <b>{ltr(fmt_quota(st['quota_gb']))}</b>"
+        )
+        lines.append(f"• باقی‌مانده: <b>{ltr(fmt_gb(st['rem_bytes']))}</b>")
+        lines.append(f"• میانگین روزانه: <b>{ltr(fmt_gb(st['avg_daily_bytes']))}</b>")
+        lines.append(f"• تخمین اتمام: <b>{est_txt}</b>")
+    else:
+        lines.append("📦 <b>مصرف دوره جاری</b>")
+        lines.append(f"• مصرف کل: <b>{ltr(fmt_gb(st['used_bytes']))}</b>")
+        lines.append(f"• میانگین روزانه: <b>{ltr(fmt_gb(st['avg_daily_bytes']))}</b>")
+        lines.append("• سقف حجم: <i>تنظیم نشده (از «⚙️ تنظیمات و شارژ» ست کن)</i>")
+
+    today_block = [
+        "📅 <b>مصرف امروز</b>",
+        f"• کل: <b>{ltr(fmt_gb(st['today_total']))}</b>",
+        f"• دانلود (RX): <b>{ltr(fmt_gb(st['today_rx']))}</b>",
+        f"• آپلود (TX): <b>{ltr(fmt_gb(st['today_tx']))}</b>",
+    ]
+    if st["today_reboots"] > 0:
+        today_block.append(f"• ریبوت امروز: <b>{st['today_reboots']} بار</b>")
+
+    raw_block = [
+        f"🔎 <b>جزئیات خام دوره</b> (از <code>{st['cycle_start']}</code> • {st['days_elapsed']} روز)",
+        f"• معیار محاسبه: <b>{mode_label(st['mode'])}</b>",
+        f"• دانلود خام (RX): <b>{ltr(fmt_gb(st['cycle_rx']))}</b>",
+        f"• آپلود خام (TX): <b>{ltr(fmt_gb(st['cycle_tx']))}</b>",
+    ]
+    if st["offset_bytes"] > 0:
+        raw_block.append(f"• مصرف قبلی (Offset): <b>{ltr(fmt_gb(st['offset_bytes']))}</b>")
+
+    lines.append("")
+    lines.append("<blockquote>" + "\n".join(today_block) + "</blockquote>")
+    lines.append("")
+    lines.append("<blockquote>" + "\n".join(raw_block) + "</blockquote>")
+    return "\n".join(lines)
+
+
+def format_home_view(db, notice: str = "") -> str:
     srvs = list(db.servers.find().sort("_id", 1))
     if not srvs:
-        return "هنوز هیچ دیتایی از میکروتیک دریافت نشده است."
-    lines = [f"📊 <b>{html.escape(title)}</b>\n"]
+        return (
+            "📊 <b>مانیتورینگ ترافیک سرورها</b>\n\n"
+            "هنوز دیتایی از میکروتیک دریافت نشده است.\n"
+            "به‌محض اجرای اسکریپت روی روتر، سرورها این‌جا نمایش داده می‌شوند."
+        )
+    if len(srvs) == 1:
+        return format_server_card(db, srvs[0], notice=notice)
+
+    lines = []
+    if notice:
+        lines.append(notice)
+        lines.append("")
+    lines.append("📊 <b>وضعیت کلی سرورها</b>")
+    lines.append("برای مشاهده جزئیات و تنظیمات، روی نام هر سرور بزن.")
+
     for srv in srvs:
         st = build_server_stats(db, srv)
-        dot = "🟢" if st["online"] else "🔴"
-        seen_txt = (
-            f"{st['mins_ago']} دقیقه پیش" if st["mins_ago"] is not None else "نامشخص"
-        )
-        lines.append(
-            f"{dot} <b>{html.escape(st['name'])}</b> (<code>{html.escape(st['id'])}</code>)"
-        )
-        lines.append(f"• آخرین گزارش: {seen_txt}")
-        lines.append(
-            f"• امروز: <b>{fmt_gb(st['today_total'])}</b> "
-            f"(↓ {fmt_gb(st['today_rx'])} | ↑ {fmt_gb(st['today_tx'])})"
-        )
-        if st["today_reboots"] > 0:
-            lines.append(f"• ریبوت امروز: {st['today_reboots']} بار")
-        lines.append(
-            f"• دوره جاری (از {st['cycle_start']} — {st['days_elapsed']} روز):"
-        )
-        lines.append(
-            f"  ↓ RX: {fmt_gb(st['cycle_rx'])} | ↑ TX: {fmt_gb(st['cycle_tx'])} | جمع: {fmt_gb(st['cycle_total'])}"
-        )
-        if st["offset_bytes"] > 0:
-            lines.append(f"  + مصرف قبلی ثبت‌شده: {fmt_gb(st['offset_bytes'])}")
-        lines.append(f"  معیار محاسبه ({mode_label(st['mode'])}): <b>{fmt_gb(st['used_bytes'])}</b>")
+        dot, seen_txt = status_info(st["online"], st["mins_ago"])
+        block = [f"{dot} <b>{html.escape(st['name'])}</b>  <i>({seen_txt})</i>"]
         if st["quota_gb"] > 0:
-            est_txt = f"{st['est_days']:.1f} روز" if st["est_days"] is not None else "نامشخص"
-            lines.append(
-                f"  سقف: <b>{st['quota_gb']:.0f} GB</b> ({st['pct']:.1f}%) | "
-                f"باقی‌مانده: <b>{fmt_gb(st['rem_bytes'])}</b>"
+            pct_txt = f"{min(st['pct'], 999.9):.0f}%"
+            block.append(f"<code>{make_bar(st['pct'], 10)}</code>  <b>{ltr(pct_txt)}</b>")
+            block.append(
+                f"• مصرف: <b>{ltr(fmt_gb(st['used_bytes']))}</b> از <b>{ltr(fmt_quota(st['quota_gb']))}</b>"
             )
-            lines.append(
-                f"  میانگین روزانه: {fmt_gb(st['avg_daily_bytes'])} | تخمین اتمام: <b>{est_txt}</b>"
-            )
+            block.append(f"• باقی‌مانده: <b>{ltr(fmt_gb(st['rem_bytes']))}</b>")
         else:
-            lines.append("  سقف حجم هنوز تنظیم نشده (مثال: <code>/setquota s2 1000</code>)")
+            block.append(f"• مصرف دوره: <b>{ltr(fmt_gb(st['used_bytes']))}</b> (بدون سقف)")
+        block.append(f"• امروز: <b>{ltr(fmt_gb(st['today_total']))}</b>")
         lines.append("")
-    return "\n".join(lines).strip()
+        lines.append("<blockquote>" + "\n".join(block) + "</blockquote>")
+    return "\n".join(lines)
 
 
-def build_main_keyboard(db) -> dict:
+def format_cron_report(db) -> str:
     srvs = list(db.servers.find().sort("_id", 1))
-    rows = [[{"text": "🔄 بروزرسانی آمار", "callback_data": "refresh"}]]
-    for srv in srvs:
-        sid = srv["_id"]
-        rows.append(
-            [
-                {"text": f"📅 ۷ روز {sid}", "callback_data": f"7d:{sid}"},
-                {"text": f"🗓 دوره‌های {sid}", "callback_data": f"cyc:{sid}"},
-            ]
+    if not srvs:
+        return "🌙 گزارش شبانه: هنوز دیتایی از میکروتیک دریافت نشده است."
+    cards = [format_server_card(db, s) for s in srvs]
+    header = f"🌙 <b>گزارش شبانه ترافیک</b>  •  <code>{today_irst()}</code>"
+    sep = "\n\n━━━━━━━━━━━━━━━\n\n"
+    return f"{header}\n\n" + sep.join(cards)
+
+
+def format_7days(db, sid: str) -> str:
+    srv = db.servers.find_one({"_id": sid})
+    if not srv:
+        return "این سرور پیدا نشد."
+    st = build_server_stats(db, srv)
+    last7 = list(reversed(st["series"][-7:]))
+    max_total = max((d["total"] for d in last7), default=0)
+    today_str = today_irst()
+    yest_str = yesterday_irst()
+
+    lines = [f"📅 <b>مصرف ۷ روز اخیر — {html.escape(st['name'])}</b>"]
+    for item in last7:
+        tag = ""
+        if item["date"] == today_str:
+            tag = " (امروز)"
+        elif item["date"] == yest_str:
+            tag = " (دیروز)"
+        rb = f"  •  🔁 {item['reboots']} ریبوت" if item["reboots"] > 0 else ""
+        ratio = (item["total"] / max_total * 100.0) if max_total > 0 else 0.0
+        bar = make_bar(ratio, 8)
+        lines.append("")
+        lines.append(f"<b><code>{item['date']}</code></b>{tag}{rb}")
+        lines.append(f"<code>{bar}</code>  <b>{ltr(fmt_gb(item['total']))}</b>")
+        lines.append(
+            f"• دانلود: {ltr(fmt_gb(item['rx']))}  |  آپلود: {ltr(fmt_gb(item['tx']))}"
         )
+    return "\n".join(lines)
+
+
+def format_cycles(db, sid: str) -> str:
+    srv = db.servers.find_one({"_id": sid})
+    name = html.escape(srv.get("name", sid)) if srv else html.escape(sid)
+    docs = list(db.cycles.find({"server_id": sid}).sort("ended_at", -1).limit(8))
+    if not docs:
+        return (
+            f"🗓 <b>تاریخچه دوره‌های {name}</b>\n\n"
+            "هنوز دوره آرشیوشده‌ای ثبت نشده است.\n"
+            "وقتی از منوی تنظیمات روی «شروع دوره جدید» بزنی، آمار دوره قبلی این‌جا ذخیره می‌شود."
+        )
+    lines = [f"🗓 <b>تاریخچه دوره‌های {name}</b>"]
+    for c in docs:
+        q_gb = float(c.get("quota_gb", 0))
+        q_txt = ltr(fmt_quota(q_gb)) if q_gb > 0 else "تنظیم‌نشده"
+        block = [
+            f"<code>{c['cycle_start']}</code> تا <code>{c['cycle_end']}</code>",
+            f"• محاسبه‌شده ({mode_label(c.get('mode', 'both'))}): <b>{ltr(fmt_gb(c['used_bytes']))}</b>",
+            f"• سقف دوره: <b>{q_txt}</b>",
+            f"• دانلود خام: {ltr(fmt_gb(c['rx']))}  |  آپلود خام: {ltr(fmt_gb(c['tx']))}",
+        ]
+        lines.append("")
+        lines.append("<blockquote>" + "\n".join(block) + "</blockquote>")
+    return "\n".join(lines)
+
+
+# ---------------- Inline Keyboards ----------------
+
+def kb_dashboard_row() -> list:
     if PUBLIC_URL and DASH_SECRET:
+        return [{"text": "📈 باز کردن داشبورد وب", "url": f"{PUBLIC_URL}/?key={DASH_SECRET}"}]
+    return []
+
+
+def kb_server_detail(sid: str, single: bool = False) -> dict:
+    rows = [
+        [{"text": "🔄 بروزرسانی آمار", "callback_data": f"srv:{sid}"}],
+        [
+            {"text": "📅 ۷ روز اخیر", "callback_data": f"7d:{sid}"},
+            {"text": "🗓 تاریخچه دوره‌ها", "callback_data": f"cyc:{sid}"},
+        ],
+        [{"text": "⚙️ تنظیمات و شارژ", "callback_data": f"cfg:{sid}"}],
+    ]
+    dash_row = kb_dashboard_row()
+    if dash_row:
+        rows.append(dash_row)
+    if not single:
+        rows.append([{"text": "🔙 بازگشت به همه سرورها", "callback_data": "home"}])
+    return {"inline_keyboard": rows}
+
+
+def kb_home(db) -> dict:
+    srvs = list(db.servers.find().sort("_id", 1))
+    if not srvs:
+        rows = [[{"text": "🔄 بررسی مجدد", "callback_data": "home"}]]
+        dash_row = kb_dashboard_row()
+        if dash_row:
+            rows.append(dash_row)
+        return {"inline_keyboard": rows}
+    if len(srvs) == 1:
+        return kb_server_detail(srvs[0]["_id"], single=True)
+
+    rows = []
+    for srv in srvs:
+        st = build_server_stats(db, srv)
+        dot, _ = status_info(st["online"], st["mins_ago"])
+        pct_part = f" • {min(st['pct'], 999):.0f}%" if st["quota_gb"] > 0 else ""
+        rows.append(
+            [{"text": f"{dot} {st['name']}{pct_part}", "callback_data": f"srv:{st['id']}"}]
+        )
+    rows.append([{"text": "🔄 بروزرسانی لیست", "callback_data": "home"}])
+    dash_row = kb_dashboard_row()
+    if dash_row:
+        rows.append(dash_row)
+    return {"inline_keyboard": rows}
+
+
+def kb_settings(sid: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📦 تنظیم سقف حجم", "callback_data": f"sqm:{sid}"},
+                {"text": "➕ افزودن شارژ", "callback_data": f"aqm:{sid}"},
+            ],
+            [
+                {"text": "🔄 شروع دوره جدید", "callback_data": f"ncm:{sid}"},
+                {"text": "🧮 مصرف قبلی", "callback_data": f"off:{sid}"},
+            ],
+            [
+                {"text": "⚖️ معیار محاسبه", "callback_data": f"mdm:{sid}"},
+                {"text": "✏️ تغییر نام", "callback_data": f"nm:{sid}"},
+            ],
+            [{"text": "🔙 بازگشت به گزارش سرور", "callback_data": f"srv:{sid}"}],
+        ]
+    }
+
+
+def kb_setquota(sid: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "500 GB", "callback_data": f"sq:500:{sid}"},
+                {"text": "1,000 GB", "callback_data": f"sq:1000:{sid}"},
+                {"text": "1,500 GB", "callback_data": f"sq:1500:{sid}"},
+            ],
+            [
+                {"text": "2,000 GB", "callback_data": f"sq:2000:{sid}"},
+                {"text": "3,000 GB", "callback_data": f"sq:3000:{sid}"},
+                {"text": "5,000 GB", "callback_data": f"sq:5000:{sid}"},
+            ],
+            [{"text": "✍️ وارد کردن عدد دلخواه", "callback_data": f"sqc:{sid}"}],
+            [{"text": "🔙 بازگشت", "callback_data": f"cfg:{sid}"}],
+        ]
+    }
+
+
+def kb_addquota(sid: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "+100 GB", "callback_data": f"aq:100:{sid}"},
+                {"text": "+250 GB", "callback_data": f"aq:250:{sid}"},
+                {"text": "+500 GB", "callback_data": f"aq:500:{sid}"},
+            ],
+            [
+                {"text": "+1,000 GB", "callback_data": f"aq:1000:{sid}"},
+                {"text": "+2,000 GB", "callback_data": f"aq:2000:{sid}"},
+            ],
+            [{"text": "✍️ وارد کردن عدد دلخواه", "callback_data": f"aqc:{sid}"}],
+            [{"text": "🔙 بازگشت", "callback_data": f"cfg:{sid}"}],
+        ]
+    }
+
+
+def kb_mode(sid: str, current_mode: str) -> dict:
+    def label(m: str, txt: str) -> str:
+        return f"✅ {txt}" if current_mode == m else txt
+
+    return {
+        "inline_keyboard": [
+            [{"text": label("both", "مجموع ورودی + خروجی (RX + TX)"), "callback_data": f"md:both:{sid}"}],
+            [
+                {"text": label("tx", "فقط آپلود (TX)"), "callback_data": f"md:tx:{sid}"},
+                {"text": label("rx", "فقط دانلود (RX)"), "callback_data": f"md:rx:{sid}"},
+            ],
+            [{"text": label("max", "جهت بزرگ‌تر (Max)"), "callback_data": f"md:max:{sid}"}],
+            [{"text": "🔙 بازگشت", "callback_data": f"cfg:{sid}"}],
+        ]
+    }
+
+
+def kb_newcycle(sid: str, quota_gb: float) -> dict:
+    rows = []
+    if quota_gb > 0:
         rows.append(
             [
                 {
-                    "text": "📈 باز کردن داشبورد وب",
-                    "url": f"{PUBLIC_URL}/?key={DASH_SECRET}",
+                    "text": f"✅ تایید و شروع با سقف {fmt_quota(quota_gb)}",
+                    "callback_data": f"ncok:{sid}",
                 }
             ]
         )
+    rows.append([{"text": "✍️ تایید و شروع با سقف جدید", "callback_data": f"ncc:{sid}"}])
+    rows.append([{"text": "❌ انصراف", "callback_data": f"cfg:{sid}"}])
     return {"inline_keyboard": rows}
 
+
+def kb_offset(sid: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "۰ گیگابایت (صفر کردن Offset)", "callback_data": f"off0:{sid}"}],
+            [{"text": "❌ انصراف", "callback_data": f"cfg:{sid}"}],
+        ]
+    }
+
+
+def kb_cancel(sid: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "❌ انصراف", "callback_data": f"cfg:{sid}"}],
+        ]
+    }
+
+
+def kb_back_from_sub(sid: str, refresh_cb: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "🔄 بروزرسانی", "callback_data": refresh_cb}],
+            [{"text": "🔙 بازگشت به گزارش سرور", "callback_data": f"srv:{sid}"}],
+        ]
+    }
+
+
+def kb_alert(sid: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📊 جزئیات سرور", "callback_data": f"srv:{sid}"},
+                {"text": "➕ افزودن شارژ", "callback_data": f"aqm:{sid}"},
+            ]
+        ]
+    }
+
+
+# ---------------- Alerts ----------------
 
 def check_and_send_alerts(db, srv: dict):
     quota_gb = float(srv.get("quota_gb", 0))
@@ -288,15 +679,118 @@ def check_and_send_alerts(db, srv: dict):
         if pct >= th and th not in alerted:
             db.servers.update_one({"_id": srv["_id"]}, {"$addToSet": {"alerted_pct": th}})
             rem = max(0, int(quota_gb * GIB) - used_b)
+            bar = make_bar(pct, 10)
+            pct_txt = f"{min(pct, 999.9):.1f}%"
             send_tg(
                 ADMIN_CHAT_ID,
                 f"⚠️ <b>هشدار مصرف حجم — {html.escape(srv.get('name', srv['_id']))}</b>\n\n"
-                f"مصرف به <b>{pct:.1f}%</b> از سقف <b>{quota_gb:.0f} GB</b> رسید.\n"
-                f"• مصرف‌شده: <b>{fmt_gb(used_b)}</b>\n"
-                f"• باقی‌مانده: <b>{fmt_gb(rem)}</b>\n"
+                f"<code>{bar}</code>  <b>{ltr(pct_txt)}</b>\n"
+                f"• مصرف‌شده: <b>{ltr(fmt_gb(used_b))}</b> از <b>{ltr(fmt_quota(quota_gb))}</b>\n"
+                f"• باقی‌مانده: <b>{ltr(fmt_gb(rem))}</b>\n"
                 f"• معیار: {mode_label(srv.get('billing_mode', 'both'))}",
+                kb_alert(srv["_id"]),
             )
 
+
+# ---------------- Actions Helpers ----------------
+
+def apply_set_quota(db, sid: str, q_gb: float) -> Optional[dict]:
+    srv = db.servers.find_one({"_id": sid})
+    if not srv:
+        return None
+    used_b = calc_used_bytes(
+        int(srv.get("cycle_rx", 0)),
+        int(srv.get("cycle_tx", 0)),
+        srv.get("billing_mode", "both"),
+    ) + int(srv.get("cycle_offset_bytes", 0))
+    db.servers.update_one(
+        {"_id": sid},
+        {"$set": {"quota_gb": q_gb, "alerted_pct": recalc_alerted(used_b, q_gb)}},
+    )
+    return db.servers.find_one({"_id": sid})
+
+
+def apply_add_quota(db, sid: str, add_gb: float) -> Optional[dict]:
+    srv = db.servers.find_one({"_id": sid})
+    if not srv:
+        return None
+    new_q = float(srv.get("quota_gb", 0)) + add_gb
+    used_b = calc_used_bytes(
+        int(srv.get("cycle_rx", 0)),
+        int(srv.get("cycle_tx", 0)),
+        srv.get("billing_mode", "both"),
+    ) + int(srv.get("cycle_offset_bytes", 0))
+    db.servers.update_one(
+        {"_id": sid},
+        {"$set": {"quota_gb": new_q, "alerted_pct": recalc_alerted(used_b, new_q)}},
+    )
+    return db.servers.find_one({"_id": sid})
+
+
+def apply_set_offset(db, sid: str, off_gb: float) -> Optional[dict]:
+    srv = db.servers.find_one({"_id": sid})
+    if not srv:
+        return None
+    off_b = int(off_gb * GIB)
+    used_b = calc_used_bytes(
+        int(srv.get("cycle_rx", 0)),
+        int(srv.get("cycle_tx", 0)),
+        srv.get("billing_mode", "both"),
+    ) + off_b
+    q_gb = float(srv.get("quota_gb", 0))
+    db.servers.update_one(
+        {"_id": sid},
+        {
+            "$set": {
+                "cycle_offset_bytes": off_b,
+                "alerted_pct": recalc_alerted(used_b, q_gb),
+            }
+        },
+    )
+    return db.servers.find_one({"_id": sid})
+
+
+def apply_new_cycle(db, sid: str, new_q: Optional[float] = None) -> tuple[Optional[dict], int]:
+    srv = db.servers.find_one({"_id": sid})
+    if not srv:
+        return (None, 0)
+    final_q = float(srv.get("quota_gb", 0)) if new_q is None else new_q
+    today_str = today_irst()
+    c_rx = int(srv.get("cycle_rx", 0))
+    c_tx = int(srv.get("cycle_tx", 0))
+    mode = srv.get("billing_mode", "both")
+    used_b = calc_used_bytes(c_rx, c_tx, mode) + int(srv.get("cycle_offset_bytes", 0))
+    db.cycles.insert_one(
+        {
+            "server_id": sid,
+            "cycle_start": srv.get("cycle_start", today_str),
+            "cycle_end": today_str,
+            "rx": c_rx,
+            "tx": c_tx,
+            "offset_bytes": int(srv.get("cycle_offset_bytes", 0)),
+            "used_bytes": used_b,
+            "quota_gb": float(srv.get("quota_gb", 0)),
+            "mode": mode,
+            "ended_at": now_utc(),
+        }
+    )
+    db.servers.update_one(
+        {"_id": sid},
+        {
+            "$set": {
+                "cycle_start": today_str,
+                "cycle_rx": 0,
+                "cycle_tx": 0,
+                "cycle_offset_bytes": 0,
+                "quota_gb": final_q,
+                "alerted_pct": [],
+            }
+        },
+    )
+    return (db.servers.find_one({"_id": sid}), used_b)
+
+
+# ---------------- FastAPI Routes ----------------
 
 @app.api_route("/api/ingest", methods=["GET", "POST"])
 def ingest(
@@ -409,43 +903,6 @@ def ingest(
     }
 
 
-def format_7days(db, sid: str) -> str:
-    srv = db.servers.find_one({"_id": sid})
-    if not srv:
-        return f"سرور <code>{html.escape(sid)}</code> پیدا نشد."
-    st = build_server_stats(db, srv)
-    lines = [f"📅 <b>۷ روز اخیر — {html.escape(st['name'])}</b>\n"]
-    for item in reversed(st["series"][-7:]):
-        rb = f" 🔁{item['reboots']}" if item["reboots"] > 0 else ""
-        lines.append(
-            f"<code>{item['date']}</code> → <b>{fmt_gb(item['total'])}</b> "
-            f"(↓{fmt_gb(item['rx'])} | ↑{fmt_gb(item['tx'])}){rb}"
-        )
-    return "\n".join(lines)
-
-
-def format_cycles(db, sid: str) -> str:
-    docs = list(db.cycles.find({"server_id": sid}).sort("ended_at", -1).limit(10))
-    if not docs:
-        return f"هنوز دوره آرشیوشده‌ای برای <code>{html.escape(sid)}</code> ثبت نشده است."
-    lines = [f"🗓 <b>تاریخچه دوره‌های {html.escape(sid)}</b>\n"]
-    for c in docs:
-        lines.append(
-            f"• <code>{c['cycle_start']}</code> تا <code>{c['cycle_end']}</code>\n"
-            f"  جمع: <b>{fmt_gb(c['rx'] + c['tx'])}</b> "
-            f"(↓{fmt_gb(c['rx'])} | ↑{fmt_gb(c['tx'])}) | "
-            f"محاسبه‌شده ({c.get('mode','both')}): {fmt_gb(c['used_bytes'])}"
-        )
-    return "\n".join(lines)
-
-
-def recalc_alerted(used_b: int, quota_gb: float) -> list:
-    if quota_gb <= 0:
-        return []
-    pct = used_b / (quota_gb * GIB) * 100.0
-    return [th for th in [75, 90, 95, 100] if pct >= th]
-
-
 @app.post("/api/telegram")
 async def telegram_webhook(request: Request):
     if TG_WEBHOOK_SECRET:
@@ -456,21 +913,313 @@ async def telegram_webhook(request: Request):
     data = await request.json()
     db = get_db()
 
+    # ---------- Button Callbacks ----------
     if "callback_query" in data:
         cb = data["callback_query"]
-        chat_id = str(cb.get("message", {}).get("chat", {}).get("id", ""))
-        answer_cb(cb.get("id", ""))
+        cb_id = cb.get("id", "")
+        msg = cb.get("message") or {}
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        msg_id = msg.get("message_id")
+
         if chat_id != ADMIN_CHAT_ID:
+            answer_cb(cb_id)
             return {"ok": True}
+
+        clear_pending(db, chat_id)
         cb_data = cb.get("data", "")
-        if cb_data == "refresh":
-            send_tg(chat_id, format_stats_text(db), build_main_keyboard(db))
-        elif cb_data.startswith("7d:"):
-            send_tg(chat_id, format_7days(db, cb_data[3:]))
-        elif cb_data.startswith("cyc:"):
-            send_tg(chat_id, format_cycles(db, cb_data[4:]))
+        is_single = db.servers.count_documents({}) <= 1
+
+        if cb_data in ("home", "refresh"):
+            answer_cb(cb_id, "آمار بروزرسانی شد")
+            edit_tg(chat_id, msg_id, format_home_view(db), kb_home(db))
+            return {"ok": True}
+
+        if cb_data.startswith("srv:"):
+            sid = cb_data[4:]
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id, "بروزرسانی شد")
+            edit_tg(chat_id, msg_id, format_server_card(db, srv), kb_server_detail(sid, single=is_single))
+            return {"ok": True}
+
+        if cb_data.startswith("7d:"):
+            sid = cb_data[3:]
+            answer_cb(cb_id)
+            edit_tg(chat_id, msg_id, format_7days(db, sid), kb_back_from_sub(sid, f"7d:{sid}"))
+            return {"ok": True}
+
+        if cb_data.startswith("cyc:"):
+            sid = cb_data[4:]
+            answer_cb(cb_id)
+            edit_tg(chat_id, msg_id, format_cycles(db, sid), kb_back_from_sub(sid, f"cyc:{sid}"))
+            return {"ok": True}
+
+        if cb_data.startswith("cfg:"):
+            sid = cb_data[4:]
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id)
+            name = html.escape(srv.get("name", sid))
+            q_gb = float(srv.get("quota_gb", 0))
+            q_txt = ltr(fmt_quota(q_gb)) if q_gb > 0 else "تنظیم نشده"
+            off_gb = int(srv.get("cycle_offset_bytes", 0)) / GIB
+            text = (
+                f"⚙️ <b>تنظیمات و شارژ — {name}</b>\n\n"
+                f"<blockquote>"
+                f"• سقف فعلی: <b>{q_txt}</b>\n"
+                f"• معیار محاسبه: <b>{mode_label(srv.get('billing_mode', 'both'))}</b>\n"
+                f"• مصرف قبلی (Offset): <b>{ltr(f'{off_gb:,.2f} GB')}</b>\n"
+                f"• شروع دوره: <code>{srv.get('cycle_start', today_irst())}</code>"
+                f"</blockquote>\n\n"
+                "گزینه مورد نظر را انتخاب کن:"
+            )
+            edit_tg(chat_id, msg_id, text, kb_settings(sid))
+            return {"ok": True}
+
+        if cb_data.startswith("sqm:"):
+            sid = cb_data[4:]
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id)
+            q_gb = float(srv.get("quota_gb", 0))
+            q_txt = ltr(fmt_quota(q_gb)) if q_gb > 0 else "تنظیم نشده"
+            edit_tg(
+                chat_id,
+                msg_id,
+                f"📦 <b>تنظیم سقف حجم — {html.escape(srv.get('name', sid))}</b>\n\n"
+                f"سقف فعلی: <b>{q_txt}</b>\n"
+                "یکی از مقادیر آماده را بزن یا عدد دلخواه وارد کن:",
+                kb_setquota(sid),
+            )
+            return {"ok": True}
+
+        if cb_data.startswith("sq:"):
+            _, val_s, sid = cb_data.split(":", 2)
+            q_gb = float(val_s)
+            updated = apply_set_quota(db, sid, q_gb)
+            if not updated:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id, f"سقف روی {fmt_quota(q_gb)} تنظیم شد")
+            notice = f"✅ سقف حجم روی <b>{ltr(fmt_quota(q_gb))}</b> تنظیم شد."
+            edit_tg(chat_id, msg_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            return {"ok": True}
+
+        if cb_data.startswith("sqc:"):
+            sid = cb_data[4:]
+            set_pending(db, chat_id, {"type": "setquota", "sid": sid})
+            answer_cb(cb_id)
+            edit_tg(
+                chat_id,
+                msg_id,
+                "✍️ <b>سقف حجم دلخواه</b>\n\n"
+                "عدد سقف حجم را به <b>گیگابایت</b> بفرست (مثال: <code>750</code> یا <code>1200</code>):",
+                kb_cancel(sid),
+            )
+            return {"ok": True}
+
+        if cb_data.startswith("aqm:"):
+            sid = cb_data[4:]
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id)
+            q_gb = float(srv.get("quota_gb", 0))
+            edit_tg(
+                chat_id,
+                msg_id,
+                f"➕ <b>افزودن شارژ — {html.escape(srv.get('name', sid))}</b>\n\n"
+                f"سقف فعلی: <b>{ltr(fmt_quota(q_gb))}</b>\n"
+                "این مقدار به سقف فعلی اضافه می‌شود و مصرف این دوره صفر نمی‌شود:",
+                kb_addquota(sid),
+            )
+            return {"ok": True}
+
+        if cb_data.startswith("aq:"):
+            _, val_s, sid = cb_data.split(":", 2)
+            add_gb = float(val_s)
+            updated = apply_add_quota(db, sid, add_gb)
+            if not updated:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            new_q = float(updated.get("quota_gb", 0))
+            answer_cb(cb_id, f"+{fmt_quota(add_gb)} اضافه شد")
+            notice = f"✅ <b>{ltr(fmt_quota(add_gb))}</b> اضافه شد (سقف جدید: <b>{ltr(fmt_quota(new_q))}</b>)."
+            edit_tg(chat_id, msg_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            return {"ok": True}
+
+        if cb_data.startswith("aqc:"):
+            sid = cb_data[4:]
+            set_pending(db, chat_id, {"type": "addquota", "sid": sid})
+            answer_cb(cb_id)
+            edit_tg(
+                chat_id,
+                msg_id,
+                "✍️ <b>مقدار شارژ دلخواه</b>\n\n"
+                "مقدار حجمی که می‌خواهی اضافه شود را به <b>گیگابایت</b> بفرست (مثال: <code>300</code>):",
+                kb_cancel(sid),
+            )
+            return {"ok": True}
+
+        if cb_data.startswith("mdm:"):
+            sid = cb_data[4:]
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id)
+            curr = srv.get("billing_mode", "both")
+            edit_tg(
+                chat_id,
+                msg_id,
+                f"⚖️ <b>معیار محاسبه حجم — {html.escape(srv.get('name', sid))}</b>\n\n"
+                "<blockquote>"
+                "• <b>مجموع (RX + TX):</b> دقیق‌ترین حالت بدبینانه برای اکثر دیتاسنترها\n"
+                "• <b>فقط آپلود (TX):</b> وقتی دیتاسنتر فقط خروجی را حساب کند\n"
+                "• <b>فقط دانلود (RX):</b> وقتی فقط ورودی حساب شود\n"
+                "• <b>جهت بزرگ‌تر (Max):</b> فقط سمت پرمصرف‌تر حساب می‌شود"
+                "</blockquote>\n\n"
+                "معیار مورد نظر را انتخاب کن:",
+                kb_mode(sid, curr),
+            )
+            return {"ok": True}
+
+        if cb_data.startswith("md:"):
+            _, mode, sid = cb_data.split(":", 2)
+            if mode not in ("both", "tx", "rx", "max"):
+                answer_cb(cb_id, "حالت نامعتبر", show_alert=True)
+                return {"ok": True}
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            used_b = calc_used_bytes(
+                int(srv.get("cycle_rx", 0)), int(srv.get("cycle_tx", 0)), mode
+            ) + int(srv.get("cycle_offset_bytes", 0))
+            db.servers.update_one(
+                {"_id": sid},
+                {
+                    "$set": {
+                        "billing_mode": mode,
+                        "alerted_pct": recalc_alerted(used_b, float(srv.get("quota_gb", 0))),
+                    }
+                },
+            )
+            updated = db.servers.find_one({"_id": sid})
+            answer_cb(cb_id, f"معیار تغییر کرد: {mode_label(mode)}")
+            notice = f"✅ معیار محاسبه روی <b>{mode_label(mode)}</b> قرار گرفت."
+            edit_tg(chat_id, msg_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            return {"ok": True}
+
+        if cb_data.startswith("ncm:"):
+            sid = cb_data[4:]
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id)
+            st = build_server_stats(db, srv)
+            q_gb = float(srv.get("quota_gb", 0))
+            edit_tg(
+                chat_id,
+                msg_id,
+                f"🔄 <b>شروع دوره جدید — {html.escape(st['name'])}</b>\n\n"
+                "آمار دوره فعلی پاک نمی‌شود و در «🗓 تاریخچه دوره‌ها» آرشیو می‌شود:\n"
+                "<blockquote>"
+                f"• شروع دوره فعلی: <code>{st['cycle_start']}</code>\n"
+                f"• مصرف فعلی: <b>{ltr(fmt_gb(st['used_bytes']))}</b>"
+                "</blockquote>\n\n"
+                "دوره جدید از امروز با مصرف صفر شروع شود؟",
+                kb_newcycle(sid, q_gb),
+            )
+            return {"ok": True}
+
+        if cb_data.startswith("ncok:"):
+            sid = cb_data[5:]
+            updated, archived_b = apply_new_cycle(db, sid, None)
+            if not updated:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id, "دوره جدید شروع شد")
+            notice = (
+                f"✅ دوره قبلی آرشیو شد ({ltr(fmt_gb(archived_b))}).\n"
+                f"دوره جدید از <code>{today_irst()}</code> شروع شد."
+            )
+            edit_tg(chat_id, msg_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            return {"ok": True}
+
+        if cb_data.startswith("ncc:"):
+            sid = cb_data[4:]
+            set_pending(db, chat_id, {"type": "newcycle", "sid": sid})
+            answer_cb(cb_id)
+            edit_tg(
+                chat_id,
+                msg_id,
+                "✍️ <b>سقف دوره جدید</b>\n\n"
+                "سقف حجم دوره جدید را به <b>گیگابایت</b> بفرست (مثال: <code>1000</code>):",
+                kb_cancel(sid),
+            )
+            return {"ok": True}
+
+        if cb_data.startswith("off:"):
+            sid = cb_data[4:]
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            set_pending(db, chat_id, {"type": "setoffset", "sid": sid})
+            answer_cb(cb_id)
+            curr_off = int(srv.get("cycle_offset_bytes", 0)) / GIB
+            edit_tg(
+                chat_id,
+                msg_id,
+                f"🧮 <b>مصرف قبلی (Offset) — {html.escape(srv.get('name', sid))}</b>\n\n"
+                f"مقدار فعلی: <b>{ltr(f'{curr_off:,.2f} GB')}</b>\n"
+                "اگر قبل از نصب این ربات مقداری مصرف شده بود، عدد آن را به <b>گیگابایت</b> بفرست (مثال: <code>120</code>):",
+                kb_offset(sid),
+            )
+            return {"ok": True}
+
+        if cb_data.startswith("off0:"):
+            sid = cb_data[5:]
+            updated = apply_set_offset(db, sid, 0.0)
+            if not updated:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            answer_cb(cb_id, "Offset صفر شد")
+            notice = "✅ مقدار مصرف قبلی (Offset) صفر شد."
+            edit_tg(chat_id, msg_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            return {"ok": True}
+
+        if cb_data.startswith("nm:"):
+            sid = cb_data[3:]
+            srv = db.servers.find_one({"_id": sid})
+            if not srv:
+                answer_cb(cb_id, "سرور پیدا نشد", show_alert=True)
+                return {"ok": True}
+            set_pending(db, chat_id, {"type": "name", "sid": sid})
+            answer_cb(cb_id)
+            edit_tg(
+                chat_id,
+                msg_id,
+                f"✏️ <b>تغییر نام نمایشی</b>\n\n"
+                f"نام فعلی: <b>{html.escape(srv.get('name', sid))}</b>\n"
+                "نام جدید را بفرست (مثال: <code>سرور ۲ ایران</code>):",
+                kb_cancel(sid),
+            )
+            return {"ok": True}
+
+        answer_cb(cb_id)
         return {"ok": True}
 
+    # ---------- Text Messages ----------
     msg = data.get("message") or {}
     chat_id = str(msg.get("chat", {}).get("id", ""))
     if chat_id != ADMIN_CHAT_ID:
@@ -479,188 +1228,159 @@ async def telegram_webhook(request: Request):
     text = (msg.get("text") or "").strip()
     if not text:
         return {"ok": True}
-    parts = text.split()
-    cmd = parts[0].split("@")[0].lower()
 
-    if cmd in ("/start", "/stats"):
-        send_tg(chat_id, format_stats_text(db), build_main_keyboard(db))
-    elif cmd == "/help":
-        send_tg(
-            chat_id,
-            "<b>راهنمای دستورات ربات ترافیک</b>\n\n"
-            "• <code>/stats</code> — گزارش کامل همه سرورها\n"
-            "• <code>/7days s2</code> — جدول ۷ روز اخیر\n"
-            "• <code>/setquota s2 1000</code> — تنظیم سقف حجم (GB)\n"
-            "• <code>/addquota s2 500</code> — اضافه کردن حجم شارژ\n"
-            "• <code>/newcycle s2 1000</code> — آرشیو دوره فعلی و شروع دوره جدید\n"
-            "• <code>/setoffset s2 120</code> — ثبت مصرف قبلی این ماه (GB)\n"
-            "• <code>/mode s2 both</code> — معیار حجم: <code>both</code> | <code>tx</code> | <code>rx</code> | <code>max</code>\n"
-            "• <code>/name s2 سرور_۲_ایران</code> — تغییر نام نمایشی سرور",
-        )
-    elif cmd == "/7days" and len(parts) >= 2:
-        send_tg(chat_id, format_7days(db, parts[1]))
-    elif cmd == "/setquota" and len(parts) >= 3:
-        sid = parts[1]
-        try:
-            q_gb = float(parts[2])
-            assert q_gb >= 0
-        except (ValueError, AssertionError):
-            send_tg(chat_id, "مقدار حجم نامعتبر است. مثال: <code>/setquota s2 1000</code>")
-            return {"ok": True}
-        srv = db.servers.find_one({"_id": sid})
-        if not srv:
-            send_tg(chat_id, f"سرور <code>{html.escape(sid)}</code> پیدا نشد.")
-            return {"ok": True}
-        used_b = calc_used_bytes(
-            int(srv.get("cycle_rx", 0)),
-            int(srv.get("cycle_tx", 0)),
-            srv.get("billing_mode", "both"),
-        ) + int(srv.get("cycle_offset_bytes", 0))
-        db.servers.update_one(
-            {"_id": sid},
-            {"$set": {"quota_gb": q_gb, "alerted_pct": recalc_alerted(used_b, q_gb)}},
-        )
-        send_tg(chat_id, f"✅ سقف حجم <b>{html.escape(sid)}</b> روی <b>{q_gb:.0f} GB</b> تنظیم شد.")
-    elif cmd == "/addquota" and len(parts) >= 3:
-        sid = parts[1]
-        try:
-            add_gb = float(parts[2])
-            assert add_gb > 0
-        except (ValueError, AssertionError):
-            send_tg(chat_id, "مقدار نامعتبر است. مثال: <code>/addquota s2 500</code>")
-            return {"ok": True}
-        srv = db.servers.find_one({"_id": sid})
-        if not srv:
-            send_tg(chat_id, f"سرور <code>{html.escape(sid)}</code> پیدا نشد.")
-            return {"ok": True}
-        new_q = float(srv.get("quota_gb", 0)) + add_gb
-        used_b = calc_used_bytes(
-            int(srv.get("cycle_rx", 0)),
-            int(srv.get("cycle_tx", 0)),
-            srv.get("billing_mode", "both"),
-        ) + int(srv.get("cycle_offset_bytes", 0))
-        db.servers.update_one(
-            {"_id": sid},
-            {"$set": {"quota_gb": new_q, "alerted_pct": recalc_alerted(used_b, new_q)}},
-        )
-        send_tg(
-            chat_id,
-            f"✅ <b>{add_gb:.0f} GB</b> اضافه شد. سقف جدید <b>{html.escape(sid)}</b>: <b>{new_q:.0f} GB</b>",
-        )
-    elif cmd == "/newcycle" and len(parts) >= 2:
-        sid = parts[1]
-        srv = db.servers.find_one({"_id": sid})
-        if not srv:
-            send_tg(chat_id, f"سرور <code>{html.escape(sid)}</code> پیدا نشد.")
-            return {"ok": True}
-        new_q = float(srv.get("quota_gb", 0))
-        if len(parts) >= 3:
-            try:
-                new_q = float(parts[2])
-                assert new_q >= 0
-            except (ValueError, AssertionError):
-                send_tg(chat_id, "مقدار حجم نامعتبر است. مثال: <code>/newcycle s2 1000</code>")
+    is_single = db.servers.count_documents({}) <= 1
+
+    # Handle slash commands (always clears pending input)
+    if text.startswith("/"):
+        clear_pending(db, chat_id)
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower()
+
+        if cmd in ("/start", "/stats", "/help", "/menu"):
+            send_tg(chat_id, format_home_view(db), kb_home(db))
+        elif cmd == "/7days" and len(parts) >= 2:
+            sid = parts[1]
+            send_tg(chat_id, format_7days(db, sid), kb_back_from_sub(sid, f"7d:{sid}"))
+        elif cmd == "/setquota" and len(parts) >= 3:
+            val = parse_gb_input(parts[2])
+            if val is None:
+                send_tg(chat_id, "مقدار نامعتبر است. بهتر است از دکمه‌های منوی <code>/start</code> استفاده کنی.")
                 return {"ok": True}
-        today_str = today_irst()
-        c_rx = int(srv.get("cycle_rx", 0))
-        c_tx = int(srv.get("cycle_tx", 0))
-        mode = srv.get("billing_mode", "both")
-        used_b = calc_used_bytes(c_rx, c_tx, mode) + int(srv.get("cycle_offset_bytes", 0))
-        db.cycles.insert_one(
-            {
-                "server_id": sid,
-                "cycle_start": srv.get("cycle_start", today_str),
-                "cycle_end": today_str,
-                "rx": c_rx,
-                "tx": c_tx,
-                "offset_bytes": int(srv.get("cycle_offset_bytes", 0)),
-                "used_bytes": used_b,
-                "quota_gb": float(srv.get("quota_gb", 0)),
-                "mode": mode,
-                "ended_at": now_utc(),
-            }
-        )
-        db.servers.update_one(
-            {"_id": sid},
-            {
-                "$set": {
-                    "cycle_start": today_str,
-                    "cycle_rx": 0,
-                    "cycle_tx": 0,
-                    "cycle_offset_bytes": 0,
-                    "quota_gb": new_q,
-                    "alerted_pct": [],
-                }
-            },
-        )
-        send_tg(
-            chat_id,
-            f"✅ دوره قبلی <b>{html.escape(sid)}</b> آرشیو شد ({fmt_gb(used_b)}).\n"
-            f"دوره جدید از <code>{today_str}</code> با سقف <b>{new_q:.0f} GB</b> شروع شد.",
-        )
-    elif cmd == "/setoffset" and len(parts) >= 3:
-        sid = parts[1]
-        try:
-            off_gb = float(parts[2])
-            assert off_gb >= 0
-        except (ValueError, AssertionError):
-            send_tg(chat_id, "مقدار نامعتبر است. مثال: <code>/setoffset s2 120</code>")
-            return {"ok": True}
-        srv = db.servers.find_one({"_id": sid})
-        if not srv:
-            send_tg(chat_id, f"سرور <code>{html.escape(sid)}</code> پیدا نشد.")
-            return {"ok": True}
-        off_b = int(off_gb * GIB)
-        used_b = calc_used_bytes(
-            int(srv.get("cycle_rx", 0)),
-            int(srv.get("cycle_tx", 0)),
-            srv.get("billing_mode", "both"),
-        ) + off_b
-        q_gb = float(srv.get("quota_gb", 0))
-        db.servers.update_one(
-            {"_id": sid},
-            {
-                "$set": {
-                    "cycle_offset_bytes": off_b,
-                    "alerted_pct": recalc_alerted(used_b, q_gb),
-                }
-            },
-        )
-        send_tg(chat_id, f"✅ مصرف قبلی دوره برای <b>{html.escape(sid)}</b> روی <b>{off_gb:.2f} GB</b> ثبت شد.")
-    elif cmd == "/mode" and len(parts) >= 3:
-        sid = parts[1]
-        mode = parts[2].lower()
-        if mode not in ("both", "tx", "rx", "max"):
-            send_tg(chat_id, "حالت مجاز: <code>both</code> | <code>tx</code> | <code>rx</code> | <code>max</code>")
-            return {"ok": True}
-        srv = db.servers.find_one({"_id": sid})
-        if not srv:
-            send_tg(chat_id, f"سرور <code>{html.escape(sid)}</code> پیدا نشد.")
-            return {"ok": True}
-        used_b = calc_used_bytes(
-            int(srv.get("cycle_rx", 0)), int(srv.get("cycle_tx", 0)), mode
-        ) + int(srv.get("cycle_offset_bytes", 0))
-        db.servers.update_one(
-            {"_id": sid},
-            {
-                "$set": {
-                    "billing_mode": mode,
-                    "alerted_pct": recalc_alerted(used_b, float(srv.get("quota_gb", 0))),
-                }
-            },
-        )
-        send_tg(chat_id, f"✅ معیار محاسبه <b>{html.escape(sid)}</b> روی <b>{mode_label(mode)}</b> قرار گرفت.")
-    elif cmd == "/name" and len(parts) >= 3:
-        sid = parts[1]
-        new_name = " ".join(parts[2:])[:60]
-        res = db.servers.update_one({"_id": sid}, {"$set": {"name": new_name}})
-        if res.matched_count == 0:
-            send_tg(chat_id, f"سرور <code>{html.escape(sid)}</code> پیدا نشد.")
+            updated = apply_set_quota(db, parts[1], val)
+            if updated:
+                notice = f"✅ سقف حجم روی <b>{ltr(fmt_quota(val))}</b> تنظیم شد."
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(parts[1], single=is_single))
+            else:
+                send_tg(chat_id, "سرور پیدا نشد.")
+        elif cmd == "/addquota" and len(parts) >= 3:
+            val = parse_gb_input(parts[2])
+            if val is None or val <= 0:
+                send_tg(chat_id, "مقدار نامعتبر است.")
+                return {"ok": True}
+            updated = apply_add_quota(db, parts[1], val)
+            if updated:
+                notice = f"✅ <b>{ltr(fmt_quota(val))}</b> اضافه شد."
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(parts[1], single=is_single))
+            else:
+                send_tg(chat_id, "سرور پیدا نشد.")
+        elif cmd == "/newcycle" and len(parts) >= 2:
+            new_q = parse_gb_input(parts[2]) if len(parts) >= 3 else None
+            updated, arch_b = apply_new_cycle(db, parts[1], new_q)
+            if updated:
+                notice = f"✅ دوره قبلی آرشیو شد ({ltr(fmt_gb(arch_b))}). دوره جدید شروع شد."
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(parts[1], single=is_single))
+            else:
+                send_tg(chat_id, "سرور پیدا نشد.")
+        elif cmd == "/setoffset" and len(parts) >= 3:
+            val = parse_gb_input(parts[2])
+            if val is None:
+                send_tg(chat_id, "مقدار نامعتبر است.")
+                return {"ok": True}
+            updated = apply_set_offset(db, parts[1], val)
+            if updated:
+                notice = f"✅ مصرف قبلی (Offset) روی <b>{ltr(f'{val:,.2f} GB')}</b> ثبت شد."
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(parts[1], single=is_single))
+            else:
+                send_tg(chat_id, "سرور پیدا نشد.")
+        elif cmd == "/mode" and len(parts) >= 3:
+            mode = parts[2].lower()
+            if mode not in ("both", "tx", "rx", "max"):
+                send_tg(chat_id, "از دکمه «⚖️ معیار محاسبه» داخل منوی تنظیمات استفاده کن.")
+                return {"ok": True}
+            srv = db.servers.find_one({"_id": parts[1]})
+            if not srv:
+                send_tg(chat_id, "سرور پیدا نشد.")
+                return {"ok": True}
+            used_b = calc_used_bytes(int(srv.get("cycle_rx", 0)), int(srv.get("cycle_tx", 0)), mode) + int(srv.get("cycle_offset_bytes", 0))
+            db.servers.update_one(
+                {"_id": parts[1]},
+                {"$set": {"billing_mode": mode, "alerted_pct": recalc_alerted(used_b, float(srv.get("quota_gb", 0)))}},
+            )
+            updated = db.servers.find_one({"_id": parts[1]})
+            notice = f"✅ معیار محاسبه روی <b>{mode_label(mode)}</b> قرار گرفت."
+            send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(parts[1], single=is_single))
+        elif cmd == "/name" and len(parts) >= 3:
+            new_name = " ".join(parts[2:])[:60]
+            res = db.servers.update_one({"_id": parts[1]}, {"$set": {"name": new_name}})
+            if res.matched_count == 0:
+                send_tg(chat_id, "سرور پیدا نشد.")
+            else:
+                updated = db.servers.find_one({"_id": parts[1]})
+                notice = f"✅ نام نمایشی به <b>{html.escape(new_name)}</b> تغییر کرد."
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(parts[1], single=is_single))
         else:
-            send_tg(chat_id, f"✅ نام <code>{html.escape(sid)}</code> به <b>{html.escape(new_name)}</b> تغییر کرد.")
-    else:
-        send_tg(chat_id, "برای دیدن لیست دستورات <code>/help</code> را بفرست.")
+            send_tg(chat_id, format_home_view(db), kb_home(db))
+        return {"ok": True}
 
+    # Handle pending interactive input from buttons
+    pending = get_pending(db, chat_id)
+    if pending:
+        ptype = pending.get("type")
+        sid = pending.get("sid", "")
+
+        if ptype == "name":
+            new_name = text[:60].strip()
+            if not new_name:
+                send_tg(chat_id, "نام نمی‌تواند خالی باشد. دوباره بفرست یا انصراف بزن:", kb_cancel(sid))
+                return {"ok": True}
+            clear_pending(db, chat_id)
+            res = db.servers.update_one({"_id": sid}, {"$set": {"name": new_name}})
+            if res.matched_count == 0:
+                send_tg(chat_id, "سرور پیدا نشد.", kb_home(db))
+                return {"ok": True}
+            updated = db.servers.find_one({"_id": sid})
+            notice = f"✅ نام نمایشی به <b>{html.escape(new_name)}</b> تغییر کرد."
+            send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            return {"ok": True}
+
+        val = parse_gb_input(text)
+        if val is None or (ptype == "addquota" and val <= 0):
+            send_tg(
+                chat_id,
+                "مقدار نامعتبر است. فقط عدد مثبت بر حسب گیگابایت بفرست (مثال: <code>750</code>):",
+                kb_cancel(sid),
+            )
+            return {"ok": True}
+
+        clear_pending(db, chat_id)
+
+        if ptype == "setquota":
+            updated = apply_set_quota(db, sid, val)
+            if updated:
+                notice = f"✅ سقف حجم روی <b>{ltr(fmt_quota(val))}</b> تنظیم شد."
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            else:
+                send_tg(chat_id, "سرور پیدا نشد.", kb_home(db))
+        elif ptype == "addquota":
+            updated = apply_add_quota(db, sid, val)
+            if updated:
+                new_q = float(updated.get("quota_gb", 0))
+                notice = f"✅ <b>{ltr(fmt_quota(val))}</b> اضافه شد (سقف جدید: <b>{ltr(fmt_quota(new_q))}</b>)."
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            else:
+                send_tg(chat_id, "سرور پیدا نشد.", kb_home(db))
+        elif ptype == "newcycle":
+            updated, arch_b = apply_new_cycle(db, sid, val)
+            if updated:
+                notice = (
+                    f"✅ دوره قبلی آرشیو شد ({ltr(fmt_gb(arch_b))}).\n"
+                    f"دوره جدید با سقف <b>{ltr(fmt_quota(val))}</b> شروع شد."
+                )
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            else:
+                send_tg(chat_id, "سرور پیدا نشد.", kb_home(db))
+        elif ptype == "setoffset":
+            updated = apply_set_offset(db, sid, val)
+            if updated:
+                notice = f"✅ مصرف قبلی (Offset) روی <b>{ltr(f'{val:,.2f} GB')}</b> ثبت شد."
+                send_tg(chat_id, format_server_card(db, updated, notice=notice), kb_server_detail(sid, single=is_single))
+            else:
+                send_tg(chat_id, "سرور پیدا نشد.", kb_home(db))
+        return {"ok": True}
+
+    # Any plain message opens the clean button dashboard
+    send_tg(chat_id, format_home_view(db), kb_home(db))
     return {"ok": True}
 
 
@@ -670,11 +1390,7 @@ def daily_cron(request: Request):
         if request.headers.get("Authorization") != f"Bearer {CRON_SECRET}":
             raise HTTPException(status_code=401, detail="unauthorized")
     db = get_db()
-    send_tg(
-        ADMIN_CHAT_ID,
-        format_stats_text(db, f"گزارش شبانه ({today_irst()})"),
-        build_main_keyboard(db),
-    )
+    send_tg(ADMIN_CHAT_ID, format_cron_report(db), kb_home(db))
     return {"ok": True}
 
 
@@ -739,7 +1455,7 @@ DATA.forEach((s, idx) => {
       مصرف: ${fmt(s.used_bytes)} از ${s.quota_gb.toFixed(0)} GB (${s.pct.toFixed(1)}%) —
       باقی‌مانده: <b>${fmt(s.rem_bytes)}</b> —
       تخمین اتمام: <b>${s.est_days !== null ? s.est_days.toFixed(1) + " روز" : "نامشخص"}</b>
-    </div>` : `<div style="font-size:13px;color:#94a3b8">سقف حجم تنظیم نشده (/setquota ${s.id} 1000)</div>`;
+    </div>` : `<div style="font-size:13px;color:#94a3b8">سقف حجم تنظیم نشده</div>`;
 
   const rowsHtml = [...s.series].reverse().slice(0, 10).map(d =>
     `<tr><td>${d.date}</td><td>${fmt(d.rx)}</td><td>${fmt(d.tx)}</td><td><b>${fmt(d.total)}</b></td><td>${d.reboots}</td></tr>`
